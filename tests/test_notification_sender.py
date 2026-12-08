@@ -292,6 +292,44 @@ class TestWechatSender(unittest.TestCase):
         self.assertEqual(payload["msgtype"], "markdown")
         self.assertEqual(payload["markdown"]["content"], "## title\nbody")
 
+    def test_gen_wechat_payload_markdown_flattens_pipe_tables(self):
+        cfg = _config(wechat_webhook_url="u", wechat_msg_type="markdown")
+        sender = WechatSender(cfg)
+        md = "| 股票 | 信号 |\n| --- | --- |\n| 600519 | 强势 |"
+        payload = sender._gen_wechat_payload(md)
+        self.assertEqual(payload["msgtype"], "markdown")
+        self.assertIn("• 600519：强势", payload["markdown"]["content"])
+        self.assertNotIn("| --- |", payload["markdown"]["content"])
+
+    @mock.patch("src.notification_sender.wechat_sender.time.sleep")
+    @mock.patch("src.notification_sender.wechat_sender.requests.post")
+    def test_send_wechat_chunked_does_not_reformat_split_fenced_code_and_respects_max_bytes(self, mock_post, _sleep):
+        mock_post.return_value = _response(200, {"errcode": 0})
+        cfg = _config(
+            wechat_webhook_url="https://wechat.example/hook",
+            wechat_msg_type="markdown",
+            wechat_max_bytes=220,
+        )
+        sender = WechatSender(cfg)
+        fenced = (
+            "```markdown\n"
+            "| ColA | ColB |\n"
+            "| --- | --- |\n"
+            + "\n".join(f"| Row{i} | Value{i}_padding_text |" for i in range(10))
+            + "\n```"
+        )
+
+        result = sender.send_to_wechat(fenced)
+
+        self.assertTrue(result)
+        self.assertGreater(mock_post.call_count, 1)
+        sent_chunks = [c.kwargs["json"]["markdown"]["content"] for c in mock_post.call_args_list]
+        for chunk in sent_chunks:
+            self.assertLessEqual(len(chunk.encode("utf-8")), 220)
+            # Fenced code rows must NOT be re-expanded into bullet rows on later chunks.
+            self.assertNotIn("• Row", chunk)
+        self.assertTrue(any("| Row0 | Value0_padding_text |" in c for c in sent_chunks))
+
     def test_gen_wechat_payload_text(self):
         cfg = _config(wechat_webhook_url="u", wechat_msg_type="text")
         sender = WechatSender(cfg)
@@ -403,7 +441,8 @@ class TestFeishuSender(unittest.TestCase):
         rendered = payload["card"]["elements"][0]["text"]["content"]
         self.assertIn("**日报**", rendered)
         self.assertIn("**📊 分析结果摘要**", rendered)
-        self.assertIn("• 股票：600519 | 信号：强势", rendered)
+        self.assertIn("• 600519：强势", rendered)
+        self.assertNotIn("股票：600519", rendered)
         self.assertIn("[详情](https://example.com/report)", rendered)
         self.assertNotIn("| --- |", rendered)
 
@@ -1550,7 +1589,10 @@ class TestCustomWebhookSender(unittest.TestCase):
         payload = sender._build_custom_webhook_payload("https://api.day.app/key", report)
 
         self.assertTrue(payload["body"].endswith("..."))
-        self.assertTrue(report.startswith(payload["body"][:-3]))
+        from src.formatters import markdown_to_plain_text
+        expected_plain = markdown_to_plain_text(report)
+        self.assertTrue(expected_plain.startswith(payload["body"][:-3]))
+        self.assertNotIn("**", payload["body"])
         self.assertLessEqual(sender._bark_encoded_bytes(payload["body"]), 3000)
         self.assertLess(self._apns_payload_bytes(payload), 4096)
 
@@ -1772,6 +1814,433 @@ class TestCustomWebhookSender(unittest.TestCase):
         self.assertEqual(body["content"], "hello")
         self.assertEqual(body["message"], "hello")
 
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_send_accepts_204_no_content_for_discord_and_generic_webhooks(self, mock_post):
+        mock_post.side_effect = [_response(204), _response(201), _response(202)]
+        cfg = _config(
+            custom_webhook_urls=[
+                "https://discord.com/api/webhooks/123/abc",
+                "https://example.com/created",
+                "https://example.com/accepted",
+            ]
+        )
+        sender = CustomWebhookSender(cfg)
+
+        result = sender.send_to_custom("hello 2xx")
+
+        self.assertTrue(result)
+        self.assertEqual(mock_post.call_count, 3)
+
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_test_custom_webhooks_accepts_204_no_content(self, mock_post):
+        mock_post.return_value = _response(204)
+        cfg = _config(custom_webhook_urls=["https://discord.com/api/webhooks/123/abc"])
+        sender = CustomWebhookSender(cfg)
+
+        attempts = sender.test_custom_webhooks("hello", timeout_seconds=5)
+
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(attempts[0]["success"])
+        self.assertEqual(attempts[0]["http_status"], 204)
+        self.assertIsNone(attempts[0]["error_code"])
+
+    @mock.patch("time.sleep", return_value=None)
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_http_200_nonzero_errcode_fails_and_triggers_template_fallback(
+        self, mock_post, _mock_sleep
+    ):
+        direct_cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=token"]
+        )
+        direct_sender = CustomWebhookSender(direct_cfg)
+
+        mock_post.return_value = _response(200, {"errcode": 310000, "errmsg": "keywords not in content"})
+        self.assertFalse(direct_sender.send_to_custom("hello"))
+
+        attempts = direct_sender.test_custom_webhooks("hello")
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(attempts[0]["success"])
+        self.assertEqual(attempts[0]["error_code"], "api_error")
+        self.assertEqual(attempts[0]["http_status"], 200)
+
+        mock_post.reset_mock()
+        mock_post.side_effect = [
+            _response(200, {"errcode": 400002, "errmsg": "msg too long"}),
+            _response(200, {"errcode": 0, "errmsg": "ok"}),
+            _response(200, {"errcode": 0, "errmsg": "ok"}),
+            _response(200, {"errcode": 0, "errmsg": "ok"}),
+        ]
+        templated_cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=token"],
+            custom_webhook_body_template='{"msgtype":"text","text":{"content":$content_json}}',
+        )
+        templated_sender = CustomWebhookSender(templated_cfg)
+
+        self.assertTrue(templated_sender.send_to_custom("A" * 40000))
+        self.assertGreater(mock_post.call_count, 1)
+
+    @mock.patch("time.sleep", return_value=None)
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_chunked_continues_after_request_exception_and_skips_empty(
+        self, mock_post, _mock_sleep
+    ):
+        cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=token"]
+        )
+        sender = CustomWebhookSender(cfg)
+
+        self.assertFalse(sender.send_to_custom("[dsa-market-region]: # (cn)\n   "))
+        mock_post.assert_not_called()
+
+        mock_post.side_effect = [
+            requests.exceptions.Timeout("chunk 1 timed out"),
+            _response(200, {"errcode": 0, "errmsg": "ok"}),
+            _response(200, {"errcode": 0, "errmsg": "ok"}),
+        ]
+        result = sender.send_to_custom("A" * 40000)
+
+        self.assertFalse(result)
+        self.assertGreaterEqual(mock_post.call_count, 2)
+
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_non_dingtalk_webhook_with_dingtalk_in_query_succeeds_across_paths(self, mock_post):
+        mock_post.return_value = _response(200, {"queued": True, "errcode": 12})
+        cfg = _config(
+            custom_webhook_urls=["https://relay.example/notify?route=dingtalk"],
+            custom_webhook_body_template='{"msgtype":"text","text":{"content":$content_json}}',
+        )
+        sender = CustomWebhookSender(cfg)
+
+        self.assertTrue(sender.send_to_custom("hello"))
+        self.assertEqual(mock_post.call_count, 1)
+
+        attempts = sender.test_custom_webhooks("hello")
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(attempts[0]["success"])
+        self.assertEqual(mock_post.call_count, 2)
+
+        self.assertTrue(sender._send_custom_webhook_image(b"png-bytes", fallback_content="hello"))
+        self.assertEqual(mock_post.call_count, 3)
+
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_error_redacts_urls_and_tokens_in_logs_and_test_attempts(self, mock_post):
+        mock_post.return_value = _response(
+            200,
+            {
+                "errcode": 310000,
+                "errmsg": (
+                    "rejected https://oapi.dingtalk.com/robot/send"
+                    "?access_token=SUPERSECRET123&sign=SIGSECRET456"
+                ),
+            },
+        )
+        cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=topsecret"],
+        )
+        sender = CustomWebhookSender(cfg)
+
+        with self.assertLogs("src.notification_sender.custom_webhook_sender", level="ERROR") as captured:
+            self.assertFalse(sender.send_to_custom("hello"))
+
+        joined_logs = "\n".join(captured.output)
+        self.assertIn("errcode=310000", joined_logs)
+        self.assertNotIn("SUPERSECRET123", joined_logs)
+        self.assertNotIn("SIGSECRET456", joined_logs)
+
+        attempts = sender.test_custom_webhooks("hello")
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(attempts[0]["success"])
+        self.assertIn("errcode=310000", attempts[0]["message"])
+        self.assertNotIn("SUPERSECRET123", attempts[0]["message"])
+        self.assertNotIn("SIGSECRET456", attempts[0]["message"])
+
+    @mock.patch("time.sleep", return_value=None)
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_rate_limit_skips_chunked_fallback_and_marks_attempt_retryable(
+        self, mock_post, _mock_sleep
+    ):
+        mock_post.return_value = _response(200, {"errcode": 410100, "errmsg": "rate limit exceeded"})
+        cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=token"],
+            custom_webhook_body_template='{"msgtype":"text","text":{"content":$content_json}}',
+        )
+        sender = CustomWebhookSender(cfg)
+
+        self.assertFalse(sender.send_to_custom("A" * 40000))
+        self.assertEqual(mock_post.call_count, 1)
+
+        attempts = sender.test_custom_webhooks("hello")
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(attempts[0]["success"])
+        self.assertEqual(attempts[0]["error_code"], "api_error")
+        self.assertTrue(attempts[0]["retryable"])
+
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_error_redacts_json_quoted_secrets_in_logs_and_test_attempts(self, mock_post):
+        mock_post.return_value = _response(
+            200,
+            {
+                "errcode": 310000,
+                "errmsg": 'invalid request: {"access_token": "JSONSECRET789", "sign": "JSONSIGN012"}',
+            },
+        )
+        cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=topsecret"],
+        )
+        sender = CustomWebhookSender(cfg)
+
+        with self.assertLogs("src.notification_sender.custom_webhook_sender", level="ERROR") as captured:
+            self.assertFalse(sender.send_to_custom("hello"))
+
+        joined_logs = "\n".join(captured.output)
+        self.assertIn("errcode=310000", joined_logs)
+        self.assertNotIn("JSONSECRET789", joined_logs)
+        self.assertNotIn("JSONSIGN012", joined_logs)
+        self.assertNotIn("[REDACTED]]", joined_logs)
+
+        attempts = sender.test_custom_webhooks("hello")
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(attempts[0]["success"])
+        self.assertNotIn("JSONSECRET789", attempts[0]["message"])
+        self.assertNotIn("JSONSIGN012", attempts[0]["message"])
+        self.assertNotIn("[REDACTED]]", attempts[0]["message"])
+
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_error_redacts_escaped_quotes_inside_json_and_escaped_json_secrets(self, mock_post):
+        nested_json = json.dumps({"password": 'PW_INNER_901"ESC\\"TAIL_902', "access_token": 'TOK_MID_903"END\\904'})
+        mock_post.return_value = _response(
+            200,
+            {
+                "errcode": 310000,
+                "errmsg": f"invalid request: {nested_json} raw={json.dumps(nested_json)}",
+            },
+        )
+        cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=topsecret"],
+        )
+        sender = CustomWebhookSender(cfg)
+
+        with self.assertLogs("src.notification_sender.custom_webhook_sender", level="ERROR") as captured:
+            self.assertFalse(sender.send_to_custom("hello"))
+
+        joined_logs = "\n".join(captured.output)
+        for leaked in ("PW_INNER_901", "TAIL_902", "TOK_MID_903", "904"):
+            self.assertNotIn(leaked, joined_logs)
+
+        attempts = sender.test_custom_webhooks("hello")
+        self.assertEqual(len(attempts), 1)
+        for leaked in ("PW_INNER_901", "TAIL_902", "TOK_MID_903", "904"):
+            self.assertNotIn(leaked, attempts[0]["message"])
+
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_error_redacts_url_adjacent_to_escaped_quote_json_and_truncated_body_fast(self, mock_post):
+        """OR-COR-87984975 & OR-COR-5cf031ab: URL before `\"` does not split redaction and truncated bodies run in linear time."""
+        import time as _time
+
+        nested_json = json.dumps({"secret": 'https://proxy.example/cb?k=SECRET999"TAIL_999\\END_999', "ok": 1})
+        mock_post.return_value = _response(
+            200,
+            {
+                "errcode": 310000,
+                "errmsg": f"proxy err: {nested_json} raw={json.dumps(nested_json)}",
+            },
+        )
+        cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=topsecret"],
+        )
+        sender = CustomWebhookSender(cfg)
+
+        with self.assertLogs("src.notification_sender.custom_webhook_sender", level="ERROR") as captured:
+            self.assertFalse(sender.send_to_custom("hello"))
+
+        joined_logs = "\n".join(captured.output)
+        attempts = sender.test_custom_webhooks("hello")
+        for surface in (joined_logs, attempts[0]["message"]):
+            for leaked in ("SECRET999", "TAIL_999", "END_999"):
+                self.assertNotIn(leaked, surface)
+
+        # Truncated large escaped-JSON secret payload must complete in linear time without backtracking.
+        truncated = r'{"secret":"' + ("a" * 50000)
+        start = _time.monotonic()
+        redacted = CustomWebhookSender._sanitize_error_text(truncated)
+        elapsed = _time.monotonic() - start
+        self.assertLess(elapsed, 0.2)
+        self.assertNotIn("aaaa", redacted)
+        self.assertNotIn("[REDACTED]]", redacted)
+
+        # Backslash-flood input must also run in linear time without ReDoS backtracking.
+        backslash_flood = "secret" + ("\\" * 50000) + "a"
+        start = _time.monotonic()
+        flood_redacted = CustomWebhookSender._sanitize_error_text(backslash_flood)
+        elapsed = _time.monotonic() - start
+        self.assertLess(elapsed, 0.2)
+        self.assertTrue(flood_redacted.startswith("secret"))
+
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_error_redacts_arbitrarily_nested_json_dumps_secrets(self, mock_post):
+        """OR-COR-f3da1870: 3x and 4x json.dumps escaped secrets with quotes, trailing backslashes, and URLs."""
+        base_payload = {
+            "secret": 'TOPSECRET_765"TAIL_SECRET_876\\END_SECRET_987\\',
+            "token": 'https://proxy.example/cb?k=URLSECRET_111"URLTAIL_222\\',
+            "ok": 1,
+        }
+        depth_0 = json.dumps(base_payload)
+        depth_1 = json.dumps(depth_0)
+        depth_2 = json.dumps(depth_1)  # 3x json.dumps: \\\"secret\\\": \\\"...\\\"
+        depth_3 = json.dumps(depth_2)  # 4x json.dumps: \\\\\\\"secret\\\\\\\": \\\\\\\"...\\\\\\\"
+
+        for label, encoded in (("3x", depth_2), ("4x", depth_3)):
+            with self.subTest(depth=label):
+                redacted = CustomWebhookSender._sanitize_error_text(encoded, max_len=2000)
+                for leaked in ("TOPSECRET_765", "TAIL_SECRET_876", "END_SECRET_987", "URLSECRET_111", "URLTAIL_222"):
+                    self.assertNotIn(leaked, redacted)
+                self.assertIn("[REDACTED]", redacted)
+                self.assertNotIn("[REDACTED]]", redacted)
+                self.assertIn("ok", redacted)
+
+        # Verify end-to-end DingTalk error logging and test attempt output on 3x json.dumps payload.
+        nested_3x = json.dumps(
+            json.dumps(
+                json.dumps({"secret": 'TOPSECRET_765"TAIL_SECRET_876\\END_SECRET_987', "ok": 1})
+            )
+        )
+        mock_post.return_value = _response(200, {"errcode": 310000, "errmsg": f"nested={nested_3x}"})
+        cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=topsecret"],
+        )
+        sender = CustomWebhookSender(cfg)
+
+        with self.assertLogs("src.notification_sender.custom_webhook_sender", level="ERROR") as captured:
+            self.assertFalse(sender.send_to_custom("hello"))
+
+        joined_logs = "\n".join(captured.output)
+        attempts = sender.test_custom_webhooks("hello")
+        for surface in (joined_logs, attempts[0]["message"]):
+            for leaked in ("TOPSECRET_765", "TAIL_SECRET_876", "END_SECRET_987", "topsecret"):
+                self.assertNotIn(leaked, surface)
+            self.assertNotIn("[REDACTED]]", surface)
+
+    @mock.patch("time.sleep", return_value=None)
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_system_busy_errcode_minus_one_is_retryable_but_not_rate_limited(
+        self, mock_post, mock_sleep
+    ):
+        mock_post.side_effect = [
+            _response(200, {"errcode": 400002, "errmsg": "msg too long"}),
+            _response(200, {"errcode": -1, "errmsg": "system busy"}),
+            _response(200, {"errcode": 0, "errmsg": "ok"}),
+            _response(200, {"errcode": 0, "errmsg": "ok"}),
+            _response(200, {"errcode": 0, "errmsg": "ok"}),
+        ]
+        cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=token"],
+            custom_webhook_body_template='{"msgtype":"text","text":{"content":$content_json}}',
+        )
+        sender = CustomWebhookSender(cfg)
+
+        # Chunk 1 fails with errcode=-1 ("system busy"), but remaining 3 chunks still continue cleanly.
+        self.assertFalse(sender.send_to_custom("A" * 60000))
+        self.assertEqual(mock_post.call_count, 5)
+        self.assertEqual(mock_sleep.call_count, 3)
+
+        mock_post.side_effect = None
+        mock_post.return_value = _response(200, {"errcode": -1, "errmsg": "system busy"})
+        attempts = sender.test_custom_webhooks("hello")
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(attempts[0]["success"])
+        self.assertEqual(attempts[0]["error_code"], "api_error")
+        self.assertTrue(attempts[0]["retryable"])
+
+    @mock.patch("time.sleep", return_value=None)
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_relay_url_preserves_markdown_format_and_chunking_without_template(
+        self, mock_post, _mock_sleep
+    ):
+        mock_post.return_value = _response(200, {"queued": True})
+        cfg = _config(
+            custom_webhook_urls=["https://relay.example.test/dingtalk"],
+        )
+        sender = CustomWebhookSender(cfg)
+
+        long_report = ("line\n" * 4500).strip()
+        self.assertTrue(sender.send_to_custom(long_report))
+        self.assertGreater(mock_post.call_count, 1)
+        for call in mock_post.call_args_list:
+            payload = json.loads(call.kwargs["data"].decode("utf-8"))
+            self.assertEqual(payload["msgtype"], "markdown")
+            self.assertIn("text", payload["markdown"])
+
+        mock_post.reset_mock()
+        attempts = sender.test_custom_webhooks("short relay notice")
+        self.assertEqual(len(attempts), 1)
+        self.assertTrue(attempts[0]["success"])
+        test_payload = json.loads(mock_post.call_args.kwargs["data"].decode("utf-8"))
+        self.assertEqual(test_payload["msgtype"], "markdown")
+
+        mock_post.reset_mock()
+        self.assertTrue(sender._send_custom_webhook_image(b"png-bytes", fallback_content="fallback notice"))
+        image_fallback_payload = json.loads(mock_post.call_args.kwargs["data"].decode("utf-8"))
+        self.assertEqual(image_fallback_payload["msgtype"], "markdown")
+
+    @mock.patch("time.sleep", return_value=None)
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_chunked_fallback_aborts_immediately_on_chunk_rate_limit(
+        self, mock_post, mock_sleep
+    ):
+        mock_post.side_effect = [
+            _response(200, {"errcode": 400002, "errmsg": "msg too long"}),
+            _response(200, {"errcode": 410100, "errmsg": "rate limit exceeded"}),
+            _response(200, {"errcode": 0, "errmsg": "ok"}),
+            _response(200, {"errcode": 0, "errmsg": "ok"}),
+        ]
+        cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=token"],
+            custom_webhook_body_template='{"msgtype":"text","text":{"content":$content_json}}',
+        )
+        sender = CustomWebhookSender(cfg)
+
+        self.assertFalse(sender.send_to_custom("A" * 60000))
+        # 1 templated attempt + 1 chunk that hit 410100 rate limit; remaining chunks aborted cleanly.
+        self.assertEqual(mock_post.call_count, 2)
+        mock_sleep.assert_not_called()
+
+    @mock.patch("time.sleep", return_value=None)
+    @mock.patch("src.notification_sender.custom_webhook_sender.requests.post")
+    def test_dingtalk_chunked_fallback_splits_json_escaped_content_losslessly(
+        self, mock_post, _mock_sleep
+    ):
+        import re as _re
+
+        call_index = 0
+
+        def _side_effect(*_args, **_kwargs):
+            nonlocal call_index
+            call_index += 1
+            if call_index == 1:
+                return _response(200, {"errcode": 400002, "errmsg": "msg too long"})
+            return _response(200, {"errcode": 0, "errmsg": "ok"})
+
+        mock_post.side_effect = _side_effect
+        content = '"' * 18500
+        cfg = _config(
+            custom_webhook_urls=["https://oapi.dingtalk.com/robot/send?access_token=token"],
+            custom_webhook_body_template='{"msgtype":"text","text":{"content":$content_json}}',
+        )
+        sender = CustomWebhookSender(cfg)
+
+        self.assertTrue(sender.send_to_custom(content))
+        self.assertGreater(mock_post.call_count, 1)
+
+        reconstructed = []
+        for call in mock_post.call_args_list[1:]:
+            raw_body = call.kwargs["data"]
+            self.assertLessEqual(len(raw_body), 20000)
+            payload = json.loads(raw_body.decode("utf-8"))
+            text = _re.sub(r"\n\n📄 \*\(\d+/\d+\)\*$", "", payload["markdown"]["text"])
+            reconstructed.append(text)
+
+        self.assertEqual("".join(reconstructed), content)
+
 
 class TestPushoverSender(unittest.TestCase):
     """Unit tests for PushoverSender."""
@@ -1864,6 +2333,65 @@ class TestPushplusSender(unittest.TestCase):
         self.assertTrue(result)
         self.assertGreaterEqual(mock_post.call_count, 2)
 
+    @mock.patch("src.notification_sender.pushplus_sender.time.sleep", return_value=None)
+    @mock.patch("src.notification_sender.pushplus_sender.requests.post")
+    def test_send_chunked_forwards_timeout_seconds(self, mock_post, _mock_sleep):
+        mock_post.return_value = _response(200, {"code": 200})
+        cfg = _config(pushplus_token="TOKEN")
+        sender = PushplusSender(cfg)
+
+        result = sender.send_to_pushplus("A" * 25000, timeout_seconds=7)
+
+        self.assertTrue(result)
+        self.assertGreaterEqual(mock_post.call_count, 2)
+        self.assertTrue(all(call.kwargs["timeout"] == 7 for call in mock_post.call_args_list))
+
+    @mock.patch("src.notification_sender.pushplus_sender.requests.post")
+    def test_send_skips_empty_or_metadata_only_content(self, mock_post):
+        cfg = _config(pushplus_token="TOKEN")
+        sender = PushplusSender(cfg)
+
+        result = sender.send_to_pushplus("[dsa-market-region]: # (cn)\n   ")
+
+        self.assertFalse(result)
+        mock_post.assert_not_called()
+
+    @mock.patch("src.notification_sender.pushplus_sender.time.sleep", return_value=None)
+    @mock.patch("src.notification_sender.pushplus_sender.requests.post")
+    def test_send_chunked_continues_after_chunk_exception_and_handles_invalid_json(
+        self, mock_post, _mock_sleep
+    ):
+        cfg = _config(pushplus_token="TOKEN")
+        sender = PushplusSender(cfg)
+
+        mock_post.side_effect = [
+            requests.exceptions.Timeout("chunk 1 timed out"),
+            _response(200, {"code": 200}),
+        ]
+        result = sender.send_to_pushplus("A" * 25000)
+
+        self.assertFalse(result)
+        self.assertGreaterEqual(mock_post.call_count, 2)
+
+        bad_json_resp = _response(200)
+        bad_json_resp.json.side_effect = ValueError("not json")
+        mock_post.side_effect = None
+        mock_post.return_value = bad_json_resp
+
+        self.assertFalse(sender.send_to_pushplus("hello"))
+
+    @mock.patch("src.notification_sender.pushplus_sender.requests.post")
+    def test_normalizes_invalid_or_none_pushplus_max_bytes(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 200})
+
+        for invalid_value in (None, "bad", 500, True):
+            with self.subTest(invalid_value=invalid_value):
+                cfg = _config(pushplus_token="TOKEN")
+                cfg.pushplus_max_bytes = invalid_value
+                sender = PushplusSender(cfg)
+                self.assertGreaterEqual(sender._pushplus_max_bytes, 2500)
+                self.assertTrue(sender.send_to_pushplus("hello"))
+
 
 class TestServerchan3Sender(unittest.TestCase):
     """Unit tests for Serverchan3Sender."""
@@ -1875,12 +2403,224 @@ class TestServerchan3Sender(unittest.TestCase):
         self.assertFalse(result)
 
     @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
-    def test_send_success_returns_true(self, mock_post):
-        mock_post.return_value = _response(200, {"code": 0})
-        cfg = _config(serverchan3_sendkey="SCT123")
+    def test_send_returns_false_when_sendkey_is_whitespace(self, mock_post):
+        cfg = _config(serverchan3_sendkey="   \t\n ")
         sender = Serverchan3Sender(cfg)
         result = sender.send_to_serverchan3("hello")
+        self.assertFalse(result)
+        mock_post.assert_not_called()
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_success_returns_true(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 0})
+        cfg = _config(serverchan3_sendkey="SCT12345TAbCdEf")
+        sender = Serverchan3Sender(cfg)
+        result = sender.send_to_serverchan3("hello", title="Daily Report", timeout_seconds=15)
         self.assertTrue(result)
+        mock_post.assert_called_once_with(
+            "https://sctapi.ftqq.com/SCT12345TAbCdEf.send",
+            json={"title": "Daily Report", "desp": "hello", "options": {}, "short": "hello"},
+            headers={"Content-Type": "application/json;charset=utf-8"},
+            timeout=15,
+        )
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_routes_serverchan_max_and_preserves_case_with_trimming(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 0, "message": "ok", "data": {}})
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        cfg = _config(serverchan3_sendkey=f"  {key}  ")
+        sender = Serverchan3Sender(cfg)
+
+        result = sender.send_to_serverchan3("market summary", title="Max Title")
+
+        self.assertTrue(result)
+        mock_post.assert_called_once_with(
+            f"https://12345.max.ft07.com/{key}.send",
+            json={"title": "Max Title", "desp": "market summary", "options": {}, "short": "market summary"},
+            headers={"Content-Type": "application/json;charset=utf-8"},
+            timeout=10,
+        )
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_max_success_redacts_readkey_and_sendkey_in_info_logs(self, mock_post):
+        readkey = "SCTSECRETREADKEY987654"
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        mock_post.return_value = _response(
+            200,
+            {
+                "code": 0,
+                "message": f"ok via https://12345.max.ft07.com/{key}.send",
+                "data": {
+                    "pushid": "10086",
+                    "readkey": readkey,
+                    "errno": 0,
+                },
+            },
+        )
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="INFO") as logs:
+            result = sender.send_to_serverchan3("market summary", title="Max Title")
+
+        self.assertTrue(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(readkey, joined_logs)
+        self.assertNotIn(key, joined_logs)
+        self.assertIn("10086", joined_logs)
+        self.assertIn("[REDACTED]", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_routes_serverchan3_sctp(self, mock_post):
+        mock_post.return_value = _response(200, {"code": 0})
+        key = "sctp12345tAbCdEf"
+        cfg = _config(serverchan3_sendkey=f" {key}\n")
+        sender = Serverchan3Sender(cfg)
+
+        result = sender.send_to_serverchan3("sc3 body", title="SC3 Title")
+
+        self.assertTrue(result)
+        mock_post.assert_called_once_with(
+            f"https://12345.push.ft07.com/send/{key}.send",
+            json={"title": "SC3 Title", "desp": "sc3 body", "options": {}, "short": "sc3 body"},
+            headers={"Content-Type": "application/json;charset=utf-8"},
+            timeout=10,
+        )
+
+    def test_whitespace_serverchan_sendkey_treated_as_unconfigured_across_layers(self):
+        from bot.commands.status import StatusCommand
+        from src.config import Config
+        from src.notification import NotificationChannel, NotificationService
+
+        cfg = _config(serverchan3_sendkey="   \t\n ")
+        channels = NotificationService.detect_configured_channels(cfg)
+        self.assertNotIn(NotificationChannel.SERVERCHAN3, channels)
+
+        real_cfg = Config(serverchan3_sendkey="   \t\n ")
+        issues = real_cfg.validate_structured()
+        self.assertTrue(
+            any("未配置通知渠道" in issue.message for issue in issues),
+            f"Expected missing notification warning, got: {[i.message for i in issues]}",
+        )
+
+        status_cmd = StatusCommand()
+        status = status_cmd._collect_status(real_cfg)
+        self.assertFalse(status["notify_push"])
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_max_api_error_returns_false_and_redacts_secrets(self, mock_post):
+        readkey = "SCTSECRETREADKEYERR999"
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        mock_post.return_value = _response(
+            200,
+            {
+                "code": 40001,
+                "message": f"failed for https://12345.max.ft07.com/{key}.send",
+                "data": {"readkey": readkey},
+            },
+        )
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("market summary", title="Max Title")
+
+        self.assertFalse(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(readkey, joined_logs)
+        self.assertNotIn(key, joined_logs)
+        self.assertIn("[REDACTED]", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_rejects_invalid_scx_keys_without_fallback_or_secret_leak(self, mock_post):
+        from src.notification_sender.serverchan3_sender import build_serverchan_url
+
+        invalid_keys = [
+            "scx-0-abc",
+            "scx-abc-def",
+            "scx-1-",
+            "scx-1",
+            "scx-123456789012345678901-abc",
+        ]
+        for bad_key in invalid_keys:
+            with self.subTest(bad_key=bad_key):
+                with self.assertRaises(ValueError) as ctx:
+                    build_serverchan_url(bad_key)
+                self.assertNotIn(bad_key, str(ctx.exception))
+
+                cfg = _config(serverchan3_sendkey=bad_key)
+                sender = Serverchan3Sender(cfg)
+                with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+                    result = sender.send_to_serverchan3("hello")
+                self.assertFalse(result)
+                mock_post.assert_not_called()
+                joined_logs = "\n".join(logs.output)
+                self.assertNotIn(bad_key, joined_logs)
+                self.assertNotIn("sctapi.ftqq.com", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_rejects_invalid_sctp_key_without_fallback_or_secret_leak(self, mock_post):
+        bad_key = "sctpInvalidKeyNoUid"
+        cfg = _config(serverchan3_sendkey=bad_key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("hello")
+
+        self.assertFalse(result)
+        mock_post.assert_not_called()
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(bad_key, joined_logs)
+        self.assertNotIn("sctapi.ftqq.com", joined_logs)
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_redacts_sendkey_and_url_on_request_exception(self, mock_post):
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        url = f"https://12345.max.ft07.com/{key}.send"
+        mock_post.side_effect = RuntimeError(f"Connection failed to {url} path /{key}.send")
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("hello")
+
+        self.assertFalse(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(key, joined_logs)
+        self.assertNotIn("12345.max.ft07.com", joined_logs)
+
+    def test_build_serverchan_url_case_sensitivity_and_uid_bounds(self):
+        from src.notification_sender.serverchan3_sender import build_serverchan_url
+
+        max_20 = "scx-12345678901234567890-TokenCase"
+        self.assertEqual(
+            build_serverchan_url(max_20),
+            f"https://12345678901234567890.max.ft07.com/{max_20}.send",
+        )
+        # Prefix check is strictly case-sensitive: uppercase SCX- is not routed to max.ft07.com
+        upper_key = "SCX-12345-AbCd"
+        self.assertEqual(
+            build_serverchan_url(upper_key),
+            f"https://sctapi.ftqq.com/{upper_key}.send",
+        )
+
+    @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
+    def test_send_redacts_sendkey_on_non_200_response_body(self, mock_post):
+        key = "scx-12345-AbCdEfGhIjKlMnOpQrStUvWx"
+        resp = mock.MagicMock()
+        resp.status_code = 403
+        resp.text = f"forbidden for https://12345.max.ft07.com/{key}.send"
+        mock_post.return_value = resp
+        cfg = _config(serverchan3_sendkey=key)
+        sender = Serverchan3Sender(cfg)
+
+        with self.assertLogs("src.notification_sender.serverchan3_sender", level="ERROR") as logs:
+            result = sender.send_to_serverchan3("hello")
+
+        self.assertFalse(result)
+        joined_logs = "\n".join(logs.output)
+        self.assertNotIn(key, joined_logs)
+        self.assertNotIn("12345.max.ft07.com", joined_logs)
 
     @mock.patch("src.notification_sender.serverchan3_sender.requests.post")
     def test_send_strips_hidden_market_region_metadata_from_desp(self, mock_post):
@@ -1985,6 +2725,63 @@ class TestSlackSender(unittest.TestCase):
         payload = json.loads(mock_post.call_args.kwargs["data"].decode("utf-8"))
         self.assertIn("## 日报", payload["text"])
         self.assertIn("[详情](https://example.com/report)", payload["text"])
+        block_text = payload["blocks"][0]["text"]["text"]
+        self.assertIn("*日报*", block_text)
+        self.assertIn("<https://example.com/report|详情>", block_text)
+        self.assertNotIn("## 日报", block_text)
+
+    @mock.patch("src.notification_sender.slack_sender.requests.post")
+    def test_send_slack_blocks_convert_markdown_tables(self, mock_post):
+        resp = mock.MagicMock()
+        resp.status_code = 200
+        resp.text = "ok"
+        mock_post.return_value = resp
+        cfg = _config(slack_webhook_url="https://hooks.slack.com/services/T/B/xxx")
+        sender = SlackSender(cfg)
+        md = "## 日报\n\n| 股票 | 信号 |\n| --- | --- |\n| 600519 | 强势 |"
+
+        result = sender.send_to_slack(md)
+
+        self.assertTrue(result)
+        payload = json.loads(mock_post.call_args.kwargs["data"].decode("utf-8"))
+        block_text = payload["blocks"][0]["text"]["text"]
+        self.assertIn("*日报*", block_text)
+        self.assertIn("• 600519：强势", block_text)
+        self.assertNotIn("| --- |", block_text)
+
+    def test_build_blocks_filters_whitespace_only_segments(self):
+        cfg = _config(slack_webhook_url="https://hooks.slack.com/services/T/B/xxx")
+        sender = SlackSender(cfg)
+        content = ("A" * 2995) + "\n" + (" " * 20) + "\n" + ("B" * 20)
+        blocks = sender._build_blocks(content, already_formatted=True)
+        self.assertTrue(all(b["text"]["text"].strip() for b in blocks))
+
+    @mock.patch("src.notification_sender.slack_sender.requests.post")
+    def test_send_slack_formats_full_document_before_chunking_and_caps_50_blocks(self, mock_post):
+        resp = mock.MagicMock()
+        resp.status_code = 200
+        resp.text = "ok"
+        mock_post.return_value = resp
+        cfg = _config(slack_webhook_url="https://hooks.slack.com/services/T/B/xxx")
+        sender = SlackSender(cfg)
+        # > 39KB markdown containing a table spanning the 39KB boundary.
+        padding = "X" * 38950
+        table = "\n\n| 股票 | 信号 |\n| --- | --- |\n" + "\n".join(f"| S{i:04d} | 买入 |" for i in range(40))
+        result = sender.send_to_slack(padding + table)
+
+        self.assertTrue(result)
+        self.assertGreaterEqual(mock_post.call_count, 2)
+        all_block_texts = []
+        for call in mock_post.call_args_list:
+            payload = json.loads(call.kwargs["data"].decode("utf-8"))
+            self.assertLessEqual(len(payload["blocks"]), 50)
+            for blk in payload["blocks"]:
+                self.assertTrue(blk["text"]["text"].strip())
+                all_block_texts.append(blk["text"]["text"])
+        combined = "\n".join(all_block_texts)
+        self.assertIn("• S0000：买入", combined)
+        self.assertIn("• S0039：买入", combined)
+        self.assertNotIn("| --- |", combined)
 
     @mock.patch("src.notification_sender.slack_sender.requests.post")
     def test_send_strips_hidden_market_region_metadata_from_text_payload(self, mock_post):
@@ -2230,7 +3027,8 @@ class TestTelegramSender(unittest.TestCase):
         rendered = payload["text"]
         self.assertIn("日报", rendered)
         self.assertIn("📊 分析结果摘要", rendered)
-        self.assertIn("| 股票 | 信号 |", rendered)
+        self.assertIn("• 600519：强势", rendered)
+        self.assertNotIn("| --- |", rendered)
         self.assertIn("[详情](https://example.com/report)", rendered)
         self.assertNotIn("# 日报", rendered)
 
@@ -2566,6 +3364,175 @@ class TestFeishuStructuredCard(unittest.TestCase):
         self.assertEqual(payload["msg_type"], "text")
         self.assertEqual(payload["content"]["text"], f"{keyword}\nReport")
         self.assertLessEqual(len(requests.Request("POST", url, json=payload).prepare().body), 20000)
+
+
+class DingtalkMultiDigitChunkBudgetTests(unittest.TestCase):
+    """Regression for OR-COR-a5f9e1d2: >=100 chunks must stay <= max_bytes on the wire."""
+
+    @mock.patch("src.notification_sender.dingtalk_sender.time.sleep")
+    @mock.patch("src.notification_sender.dingtalk_sender.requests.post")
+    def test_dingtalk_three_digit_chunk_headers_stay_within_wire_budget(self, mock_post, _mock_sleep):
+        from src.notification_sender.dingtalk_sender import DingtalkSender
+
+        mock_post.return_value = _response(200, {"errcode": 0, "errmsg": "ok"})
+        sender = DingtalkSender(_config(dingtalk_webhook_url="https://oapi.dingtalk.com/robot/send?access_token=tok"))
+        # Pick a small max_bytes so >=100 chunks are produced fast while exercising
+        # the exact same pagination budget logic as 20,000B with >2M ASCII bytes.
+        tight_limit = 160
+        content = "A" * 9500
+        with mock.patch("src.notification_sender.dingtalk_sender.DINGTALK_MAX_WIRE_BYTES", tight_limit):
+            ok = sender.send_to_dingtalk(content, title="Report")
+
+        self.assertTrue(ok)
+        total = mock_post.call_count
+        self.assertGreaterEqual(total, 100)
+
+        reconstructed = []
+        for idx, call in enumerate(mock_post.call_args_list):
+            payload = call.kwargs["json"]
+            wire_bytes = len(json.dumps(payload, ensure_ascii=True).encode("utf-8"))
+            self.assertLessEqual(
+                wire_bytes,
+                tight_limit,
+                f"chunk {idx + 1}/{total} exceeded wire budget: {wire_bytes} > {tight_limit}",
+            )
+            self.assertTrue(payload["markdown"]["title"].endswith(f"({idx + 1}/{total})"))
+            text = payload["markdown"]["text"]
+            if idx == 0:
+                self.assertTrue(text.startswith("### Report\n\n"))
+                text = text[len("### Report\n\n"):]
+            reconstructed.append(text)
+
+        self.assertEqual("".join(reconstructed), content)
+
+
+class FeishuLarkLazyImportTests(unittest.TestCase):
+    """Ensure lark_oapi is lazily imported on first App Bot / Stream use."""
+
+    def test_importing_notification_and_bot_platforms_does_not_load_lark_oapi(self):
+        import subprocess
+        from pathlib import Path
+
+        repo_root = Path(__file__).resolve().parents[1]
+        script = (
+            "import importlib.util, sys; "
+            "import src.notification_sender.feishu_sender as fs; "
+            "import src.notification; "
+            "import bot.platforms as bp; "
+            "expected = importlib.util.find_spec('lark_oapi') is not None; "
+            "assert 'lark_oapi' not in sys.modules, 'lark_oapi should not be eagerly imported'; "
+            "assert fs.FEISHU_SDK_AVAILABLE is expected; "
+            "assert fs.FEISHU_FILE_SDK_AVAILABLE is expected; "
+            "assert bp.FEISHU_SDK_AVAILABLE is expected; "
+            "print('LAZY_OK')"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("LAZY_OK", proc.stdout)
+
+    def test_feishu_app_bot_lazy_loads_sdk_on_first_client_init_and_respects_mocks(self):
+        import importlib.util
+        import subprocess
+        from pathlib import Path
+
+        from src.notification_sender import feishu_sender
+
+        # 1. Mock compatibility: patching _lark or lark bypasses real SDK client construction.
+        fake_lark = mock.MagicMock()
+        fake_client = mock.MagicMock()
+        fake_lark.Client.builder.return_value.app_id.return_value.app_secret.return_value.domain.return_value.log_level.return_value.build.return_value = fake_client
+        cfg = _config(
+            feishu_app_id="cli_lazy_app",
+            feishu_app_secret="secret_lazy",
+            feishu_chat_id="oc_lazy_chat",
+        )
+        with mock.patch.object(feishu_sender, "FEISHU_SDK_AVAILABLE", True), \
+             mock.patch.object(feishu_sender, "_lark", fake_lark, create=True):
+            sender = FeishuSender(cfg)
+            self.assertIs(sender._ensure_app_client(), fake_client)
+
+        with mock.patch.object(feishu_sender, "FEISHU_SDK_AVAILABLE", True), \
+             mock.patch.object(feishu_sender, "lark", fake_lark, create=True):
+            sender = FeishuSender(cfg)
+            self.assertIs(sender._ensure_app_client(), fake_client)
+
+        # 2. Clean subprocess: cold patch("_lark") does NOT trigger real import or break later real init.
+        if importlib.util.find_spec("lark_oapi") is not None:
+            repo_root = Path(__file__).resolve().parents[1]
+            script = "\n".join([
+                "import sys",
+                "from unittest import mock",
+                "from src.config import Config",
+                "from src.notification_sender import feishu_sender as fs",
+                "from src.notification_sender.feishu_sender import FeishuSender",
+                "wh = FeishuSender(Config(feishu_webhook_url='https://feishu.example/hook'))",
+                "assert 'lark_oapi' not in sys.modules",
+                "fake_lark = mock.MagicMock()",
+                "fake_client = object()",
+                "fake_lark.Client.builder.return_value.app_id.return_value.app_secret.return_value.domain.return_value.log_level.return_value.build.return_value = fake_client",
+                "with mock.patch.object(fs, '_lark', fake_lark):",
+                "    s1 = FeishuSender(Config(feishu_app_id='cli_a', feishu_app_secret='sec_a', feishu_chat_id='oc_1'))",
+                "    assert s1._ensure_app_client() is fake_client",
+                "    assert 'lark_oapi' not in sys.modules",
+                "assert fs._lark is None and 'lark_oapi' not in sys.modules",
+                "s2 = FeishuSender(Config(feishu_app_id='cli_a', feishu_app_secret='sec_a', feishu_chat_id='oc_1'))",
+                "client = s2._ensure_app_client()",
+                "assert client is not None and client is not fake_client and 'lark_oapi' in sys.modules",
+                "print('APP_BOT_LAZY_LOAD_OK')",
+            ])
+            proc = subprocess.run(
+                [sys.executable, "-c", script],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            self.assertIn("APP_BOT_LAZY_LOAD_OK", proc.stdout)
+
+    def test_detect_lark_sdk_available_handles_fake_module_and_none_entry(self):
+        import types
+        from importlib.machinery import ModuleSpec
+        from src.notification_sender import feishu_sender
+        from bot.platforms import feishu_stream
+
+        fake_mod = types.ModuleType("lark_oapi")  # __spec__ is None
+        for mod in (feishu_sender, feishu_stream):
+            with mock.patch.dict(sys.modules, {"lark_oapi": fake_mod}):
+                self.assertTrue(mod._detect_lark_sdk_available())
+            with mock.patch.dict(sys.modules, {"lark_oapi": None}):
+                self.assertFalse(mod._detect_lark_sdk_available())
+            saved = sys.modules.pop("lark_oapi", None)
+            try:
+                ns_spec = ModuleSpec(name="lark_oapi", loader=None, is_package=True)
+                with mock.patch("importlib.util.find_spec", return_value=ns_spec):
+                    self.assertFalse(mod._detect_lark_sdk_available())
+                with mock.patch("importlib.util.find_spec", side_effect=ValueError("spec is None")):
+                    self.assertFalse(mod._detect_lark_sdk_available())
+            finally:
+                if saved is not None:
+                    sys.modules["lark_oapi"] = saved
+
+    def test_app_card_request_bytes_raises_runtime_error_when_sdk_unavailable(self):
+        from src.notification_sender import feishu_sender
+
+        cfg = _config(
+            feishu_app_id="cli_lazy_app",
+            feishu_app_secret="secret_lazy",
+            feishu_chat_id="oc_lazy_chat",
+        )
+        sender = FeishuSender(cfg)
+        with mock.patch.object(feishu_sender, "FEISHU_SDK_AVAILABLE", False), \
+             mock.patch.object(feishu_sender, "_lark", None), \
+             mock.patch.object(feishu_sender, "lark", None):
+            with self.assertRaises(RuntimeError):
+                sender._app_card_request_bytes('{"elements":[]}')
 
 
 if __name__ == "__main__":

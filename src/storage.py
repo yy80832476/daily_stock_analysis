@@ -63,6 +63,7 @@ from src.agent.tools.execution import TOOL_CANCEL_EVENT, is_tool_cancellation_re
 from src.config import get_config
 from src.core.stock_execution_context import get_current_stock_cancellation, is_current_stock_cancelled
 from src.schemas.decision_profile import extract_legacy_decision_profile
+from src.utils.data_processing import normalize_non_finite_json_values
 from src.utils.sniper_points import extract_sniper_points, parse_sniper_value
 
 logger = logging.getLogger(__name__)
@@ -598,10 +599,18 @@ class PortfolioCashLedger(Base):
     amount = Column(Float, nullable=False)
     currency = Column(String(8), nullable=False, default='CNY')
     note = Column(String(255))
+    source_uid = Column(String(128))
     created_at = Column(DateTime, default=datetime.now, index=True)
 
     __table_args__ = (
         Index('ix_portfolio_cash_account_date', 'account_id', 'event_date'),
+        Index(
+            'ix_portfolio_cash_source_uid',
+            'account_id',
+            'source_uid',
+            unique=True,
+            sqlite_where=text('source_uid IS NOT NULL'),
+        ),
     )
 
 
@@ -1379,7 +1388,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 return instance
 
             logger.info(
-                "DatabaseManager 检测到不同的 db_url，切换绑定: %r -> %r",
+                "DatabaseManager detected different db_url, switching binding: %r -> %r",
                 getattr(instance, '_db_url', None),
                 requested_db_url,
             )
@@ -1469,13 +1478,14 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             self._ensure_llm_usage_telemetry_columns()
             self._ensure_decision_signal_profile_schema()
             self._ensure_stock_daily_canonical_id()
+            self._ensure_portfolio_cash_source_uid()
             self._ensure_intelligence_item_scope_values()
             self._ensure_schema_migration_record()
             self._ensure_intelligence_items_unique_index()
             self._ensure_chat_session_schema()
 
             self._initialized = True
-            logger.info(f"数据库初始化完成: {db_url}")
+            logger.info(f"Database initialization completed: {db_url}")
 
             # 注册退出钩子，确保程序退出时关闭数据库连接
             atexit.register(DatabaseManager._cleanup_engine, self._engine)
@@ -1485,7 +1495,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 if created_engine is not None:
                     created_engine.dispose()
             except Exception as cleanup_exc:
-                logger.warning("数据库初始化失败后的引擎清理也失败: %s", cleanup_exc)
+                logger.warning(
+                    "Engine cleanup after database initialization failure also failed: %s",
+                    cleanup_exc,
+                )
             self._engine = None
             self._SessionLocal = None
             if not is_candidate:
@@ -1794,6 +1807,74 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             stats["invalid_profile_count"],
             stats["skipped_existing_profile_count"],
         )
+
+    def _ensure_portfolio_cash_source_uid(self) -> None:
+        """Self-healing migration: add ``source_uid`` to portfolio_cash_ledger.
+
+        Enables idempotent broker-sync imports (e.g. IBKR Flex deposits) by
+        carrying the broker's stable transaction id on cash events, mirroring
+        the existing ``trade_uid`` dedup on trades. A partial UNIQUE index on
+        ``(account_id, source_uid)`` makes the dedup atomic, so concurrent syncs
+        cannot double-record the same deposit.
+        """
+        if not self._is_sqlite_engine:
+            return
+        try:
+            existing = {
+                column["name"]
+                for column in inspect(self._engine).get_columns(
+                    PortfolioCashLedger.__tablename__
+                )
+            }
+        except Exception as exc:
+            logger.error(
+                "[PortfolioCashLedger] failed to inspect source_uid column; "
+                "migration cannot continue safely: %s",
+                exc,
+            )
+            raise
+        if "source_uid" not in existing:
+            try:
+                with self._engine.begin() as connection:
+                    connection.exec_driver_sql(
+                        f"ALTER TABLE {PortfolioCashLedger.__tablename__} "
+                        "ADD COLUMN source_uid VARCHAR(128)"
+                    )
+            except OperationalError as exc:
+                if not self._is_sqlite_duplicate_column_error(exc, "source_uid"):
+                    raise
+
+        # Replace the plain index with a partial UNIQUE index, so a concurrent
+        # insert cannot pass the pre-insert existence check. Skip all DDL when
+        # the correct unique index is already in place (the common case on every
+        # later startup), and only rebuild an older non-unique index once.
+        try:
+            indexes = {
+                index["name"]: index
+                for index in inspect(self._engine).get_indexes(
+                    PortfolioCashLedger.__tablename__
+                )
+            }
+        except Exception as exc:
+            logger.error(
+                "[PortfolioCashLedger] failed to inspect source_uid index; "
+                "migration cannot continue safely: %s",
+                exc,
+            )
+            raise
+        existing_index = indexes.get("ix_portfolio_cash_source_uid")
+        if existing_index is not None and existing_index.get("unique"):
+            return
+
+        with self._engine.begin() as connection:
+            connection.exec_driver_sql(
+                "DROP INDEX IF EXISTS ix_portfolio_cash_source_uid"
+            )
+            connection.exec_driver_sql(
+                "CREATE UNIQUE INDEX IF NOT EXISTS ix_portfolio_cash_source_uid "
+                f"ON {PortfolioCashLedger.__tablename__} (account_id, source_uid) "
+                "WHERE source_uid IS NOT NULL"
+            )
 
     def _ensure_stock_daily_canonical_id(self) -> None:
         """Self-healing migration: add + backfill the ``canonical_id`` column.
@@ -2313,7 +2394,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 for column in inspect(self._engine).get_columns(IntelligenceItem.__tablename__)
             }
         except Exception as exc:
-            logger.warning("资讯池 scope_value 回填检查失败，已跳过: %s", exc)
+            logger.warning("Intelligence pool scope_value backfill check failed; skipped: %s", exc)
             return
         if "scope_value" not in existing:
             return
@@ -2326,7 +2407,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                     (INTELLIGENCE_ITEM_NULL_SCOPE_VALUE,),
                 )
         except Exception as exc:
-            logger.warning("资讯池 scope_value 回填失败，已跳过: %s", exc)
+            logger.warning("Intelligence pool scope_value backfill failed; skipped: %s", exc)
 
     @classmethod
     def get_instance(cls) -> 'DatabaseManager':
@@ -2359,9 +2440,9 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         try:
             if engine is not None:
                 engine.dispose()
-                logger.debug("数据库引擎已清理")
+                logger.debug("Database engine disposed")
         except Exception as e:
-            logger.warning(f"清理数据库引擎时出错: {e}")
+            logger.warning(f"Error disposing database engine: {e}")
 
     def _install_sqlite_pragma_handler(self) -> None:
         """为 SQLite 连接安装竞争保护参数。"""
@@ -2376,7 +2457,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 if self._sqlite_file_db and self._sqlite_wal_enabled:
                     cursor.execute("PRAGMA journal_mode=WAL")
             except Exception as exc:
-                logger.warning("初始化 SQLite PRAGMA 失败: %s", exc)
+                logger.warning("Failed to initialize SQLite PRAGMA: %s", exc)
             finally:
                 cursor.close()
 
@@ -2426,7 +2507,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 ):
                     delay = self._sqlite_write_retry_base_delay * (2 ** attempt)
                     logger.warning(
-                        "SQLite 写入锁冲突，准备重试: %s (%s/%s, %.2fs)",
+                        "SQLite write lock conflict, retrying: %s (%s/%s, %.2fs)",
                         operation_name,
                         attempt + 1,
                         max_retries,
@@ -2678,7 +2759,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                         session.flush()
                     local_saved_count += 1
                 except IntegrityError:
-                    logger.debug("新闻情报重复（已跳过）: %s %s", code, url_key)
+                    logger.debug("Duplicate news intelligence (skipped): %s %s", code, url_key)
 
             return local_saved_count
 
@@ -2693,11 +2774,11 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 _write,
                 is_cancelled=is_cancelled,
             )
-            logger.info(f"保存新闻情报成功: {code}, 新增 {saved_count} 条")
+            logger.info(f"Saved news intelligence: {code}, added {saved_count} record(s)")
         except CancelledError:
             return 0
         except Exception as e:
-            logger.error(f"保存新闻情报失败: {e}")
+            logger.error(f"Failed to save news intelligence: {e}")
             raise
 
         return saved_count
@@ -2734,7 +2815,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
         except Exception as e:
             logger.debug(
-                "基本面快照写入失败（fail-open）: query_id=%s code=%s err=%s",
+                "Fundamental snapshot write failed (fail-open): query_id=%s code=%s err=%s",
                 query_id,
                 code,
                 e,
@@ -2769,7 +2850,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 ).scalar_one_or_none()
             except Exception as e:
                 logger.debug(
-                    "基本面快照读取失败（fail-open）: query_id=%s code=%s err=%s",
+                    "Fundamental snapshot read failed (fail-open): query_id=%s code=%s err=%s",
                     query_id,
                     code,
                     e,
@@ -2825,7 +2906,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
         except Exception as exc:
             logger.warning(
-                "选股运行历史写入失败（fail-open）: run_id=%s err=%s",
+                "Screening run history write failed (fail-open): run_id=%s err=%s",
                 run_id,
                 exc,
             )
@@ -3054,7 +3135,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         except CancelledError:
             return 0
         except Exception as e:
-            logger.error(f"保存分析历史失败: {e}")
+            logger.error(f"Failed to save analysis history: {e}")
             return 0
 
     def update_analysis_history_diagnostics(
@@ -3129,7 +3210,8 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
         except Exception as e:
             logger.warning(
-                "更新分析历史诊断快照失败（fail-open）: query_id=%s code=%s err=%s",
+                "Failed to update analysis history diagnostic snapshot "
+                "(fail-open): query_id=%s code=%s err=%s",
                 query_id,
                 code,
                 e,
@@ -3463,6 +3545,70 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             )
             return list(results)
 
+    def get_daily_history_snapshot(
+        self,
+        day_start: datetime,
+        day_end: datetime,
+    ) -> Tuple[List[Tuple[AnalysisHistory, int]], Dict[str, int]]:
+        """Read daily representatives and latest IDs in one SQLite snapshot."""
+        history = AnalysisHistory.__table__
+        eligible = or_(history.c.report_type.is_(None), history.c.report_type != "market_review")
+        daily = (
+            select(
+                history.c.code,
+                func.max(history.c.id).label("day_max_id"),
+                func.count().label("day_count"),
+            )
+            .where(
+                eligible,
+                history.c.code != "MARKET",
+                history.c.created_at >= day_start,
+                history.c.created_at < day_end,
+            )
+            .group_by(history.c.code)
+            .cte("daily_history")
+        )
+
+        # SQLite can advance from one raw code to the next using its code index.
+        # Keep all raw codes available for service-level alias normalization,
+        # including aliases with reports only outside the requested day.
+        code_scan = history.alias("history_codes")
+        codes = select(func.min(code_scan.c.code).label("code")).cte("raw_codes", recursive=True)
+        next_code = (
+            select(func.min(code_scan.c.code))
+            .where(code_scan.c.code > codes.c.code)
+            .correlate(codes)
+            .scalar_subquery()
+        )
+        codes = codes.union_all(select(next_code).where(codes.c.code.is_not(None)))
+
+        latest = (
+            select(history.c.id)
+            .where(history.c.code == codes.c.code, eligible)
+            .order_by(history.c.id.desc())
+            .limit(1)
+            .correlate(codes)
+            .scalar_subquery()
+        )
+        snapshot = (
+            select(AnalysisHistory, codes.c.code, latest, daily.c.day_count)
+            .select_from(codes.outerjoin(daily, daily.c.code == codes.c.code)
+                         .outerjoin(history, history.c.id == daily.c.day_max_id))
+            .where(codes.c.code.is_not(None), codes.c.code.not_in(("", "MARKET")))
+        )
+
+        rows: List[Tuple[AnalysisHistory, int]] = []
+        global_latest: Dict[str, int] = {}
+        with self.get_session() as session:
+            for record, code, last_id, count in session.execute(snapshot):
+                if last_id is not None:
+                    global_latest[code] = last_id
+                if record is not None:
+                    rows.append((record, count))
+
+        rows.sort(key=lambda item: (item[0].created_at, item[0].id), reverse=True)
+        return rows, global_latest
+
     def get_latest_analysis_by_query_id(
         self,
         query_id: str,
@@ -3562,7 +3708,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
             本次实际新增的记录数（不含更新）
         """
         if df is None or df.empty:
-            logger.warning(f"保存数据为空，跳过 {code}")
+            logger.warning(f"Empty data to save, skipping {code}")
             return 0
 
         # D1: canonical_id=None → derive via the Phase 1 parser; on failure
@@ -3713,10 +3859,10 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
                 f"save_daily_data[{code}]",
                 _write,
             )
-            logger.info(f"保存 {code} 数据成功，新增 {saved_count} 条")
+            logger.info(f"Saved daily data for {code}: added {saved_count} record(s)")
             return saved_count
         except Exception as e:
-            logger.error(f"保存 {code} 数据失败: {e}")
+            logger.error(f"Failed to save daily data for {code}: {e}")
             raise
     
     def get_analysis_context(
@@ -3747,7 +3893,7 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         recent_data = self.get_latest_data(code, days=2)
         
         if not recent_data:
-            logger.warning(f"未找到 {code} 的数据")
+            logger.warning(f"No data found for {code}")
             return None
         
         today_data = recent_data[0]
@@ -3848,7 +3994,12 @@ class DatabaseManager(metaclass=_DatabaseManagerMeta):
         安全序列化为 JSON 字符串
         """
         try:
-            return json.dumps(data, ensure_ascii=False, default=str)
+            return json.dumps(
+                normalize_non_finite_json_values(data),
+                ensure_ascii=False,
+                default=str,
+                allow_nan=False,
+            )
         except Exception:
             return json.dumps(str(data), ensure_ascii=False)
 
